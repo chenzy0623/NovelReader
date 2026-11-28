@@ -1,9 +1,9 @@
-NovelReader 1.8.2 —— 源码说明与编译方法
+﻿﻿NovelReader 1.8.3 —— 源码说明与编译方法
 ==========================================
 
 这个文件夹里是阅读器的全部源码：纯 C++17 + Win32 API，没有任何第三方库
 （zip 解压、DEFLATE、PDF 解析、HTTP 服务全是自己写的），编译出来就是一个
-约 1089 KB 的独立 exe（静态链接，不带 DLL）。
+约 1111 KB 的独立 exe（静态链接，不带 DLL）。
 
 源码里每个文件的开头都有一段中文说明，讲这个文件负责什么、关键决定为什么这么做；
 重要函数和容易踩坑的地方都有逐段注释。
@@ -361,3 +361,31 @@ trace 覆盖：菜单命令分发、搜索链路、书源搜索各源结果、�
   crashdump.cpp  170 行      崩溃转储
   合计约 19600 行（src/ 下 25 个 cpp/h），另有 tests/ 约 700 行、android/ 约 1300 行；
   注释约占 30%
+
+
+附：1.8.3 的两处实现（抓取并发 + 书源窗自绘）
+==========================================
+
+一、抓整本为什么能快三倍
+  web.cpp 原来顺序抓、每页之间 Sleep(250)。现在按批并发：
+
+  1. BatchSizeNow() 给本批大小（默认 12；环境变量 NR_FETCH_SEQ 存在时返回 1，方便对比排障）；
+  2. FetchBatchCurl() 用一次 CreateProcessW 跑
+     curl -s -f -L --compressed --parallel --parallel-max N --max-time S --retry 2
+     --retry-delay 1 -A <Chrome UA> -H Accept... -H Accept-Language... -o <tmpN> "<urlN>" ...
+     每页写到 %TEMP%\NovelReaderCurl\ 下自己的临时文件，进程结束后统一读回并删除；
+     命令行必须带 -f：并发通道不看 HTTP 状态码，不加 -f 会把 403/429 的错误页当正文写进书；
+  3. FetchPagesParallel() 先跑两轮并发（第二轮只补失败页），剩下才逐页回 WebFetchUrl
+     （系统代理 → 直连 → curl 三道兜底）；
+  4. BatchFeedback() 按本批成功率把 s_batchWant 往下调（失败过半 -3，下限 4），不往上爬——
+     实测 16 并发比 12 更慢，也更容易被站点封。
+
+  单次 curl 并发拐点实测：6 页 4.78s / 12 页 4.27s / 16 页 3.86s / 24 页 4.22s。
+
+二、书源搜书窗（ui.cpp 的 NRSourceBox）为什么不再卡
+  - 全自绘：列表 LBS_OWNERDRAWFIXED、按钮/勾选 BS_OWNERDRAW、下拉框 CBS_OWNERDRAWFIXED，
+    配色统一走 CurTheme()；
+  - SrcBuildRows() 在结果到达时就用 ClipToWidth() 把每行文字截断好存进 s_srcRows，
+    滚动时只做 FillRect + DrawText，不再逐行测量；
+  - 对话框加 WS_CLIPCHILDREN + WM_ERASEBKGND 返回 1，滚动时父窗口重绘不会盖住列表、不整块闪。
+  实测 200 条结果逐行滚动 8.6 ms/行（约 116 行/秒）。

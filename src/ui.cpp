@@ -4124,6 +4124,185 @@ static void SrcRefillCombo()
     int cur = SourceCurrent();
     if (cur < 0 || cur >= (int)list.size()) cur = 0;
     SendMessageW(s_srcCombo, CB_SETCURSEL, (WPARAM)cur, 0);
+    /* 自绘下拉框不会因为 CB_SETCURSEL 自动重画"收起来那一格"，
+     * 不补这一下，刚打开对话框时书源名是空白的（要等下一次点击才出现）。 */
+    InvalidateRect(s_srcCombo, nullptr, TRUE);
+}
+
+/* ---------------- 书源搜索窗口的自绘外观 ----------------
+ *
+ * 为什么不再用系统控件堆砌：
+ *   1) 系统按钮/列表在米色纸面和夜间配色下都是"另一套皮肤"，突兀；
+ *   2) 系统 LISTBOX 在拖动滚动条时会把每条文字重新量一遍宽度（我们一条里塞了
+ *      书名 + 60 字简介），搜索结果两千条时拖动明显掉帧、还闪两下。
+ *
+ * 现在的做法：
+ *   - 列表改成 LBS_OWNERDRAWFIXED 自绘，行高固定，滚动时只做 DrawText；
+ *   - 每行显示什么、截断到多宽，都在"结果变了 / 窗口变宽了"时算一次存进 s_srcRows，
+ *     绘制时直接取，不再测量（这是卡顿的根因）；
+ *   - 对话框自己画背景、标题、标签、圆角边框（WS_CLIPCHILDREN + 双缓冲），
+ *     按钮走 DrawMiniButton，「搜全部源」画成一个开关片。
+ */
+
+/* 列表一行要显示的三段文字。tag = "[源名] "（全源模式才非空），
+ * title/desc 已经按当前列表宽度截断过（超出补省略号）。 */
+struct SrcRow {
+    std::wstring tag;
+    std::wstring title;
+    std::wstring desc;
+};
+
+static std::vector<SrcRow> s_srcRows;    /* 与 s_srcHits 一一对应 */
+static bool s_srcAllOn = true;           /* 「搜全部源」当前状态（自绘开关） */
+static HBRUSH s_srcBgBrush = nullptr;    /* 对话框底色刷，换配色时重建 */
+static COLORREF s_srcBgColor = CLR_INVALID;
+static RECT s_rcListFrame = { 0, 0, 0, 0 };  /* 列表外框（画 1px 描边） */
+static RECT s_rcEditFrame = { 0, 0, 0, 0 };  /* 输入框外框 */
+
+/* 行高：两行字（书名 + 简介）刚好放得下，且比系统默认的 16~18 高出一截，
+ * 手指点得中、眼睛不挤。只有书名没有简介的条目让书名垂直居中（见 DrawSrcRow）。 */
+static int SrcRowH() { return S(48); }
+
+/* 标题用的粗体：只建一次，退出时不特意删 —— 进程活着就一直用（和 s_uiFont 同策略）。 */
+static HFONT SrcTitleFont()
+{
+    static HFONT f = nullptr;
+    if (!f) f = MakeUiFont(11, true);
+    return f ? f : s_uiFont;
+}
+
+/* 取一个和当前配色匹配的底色画刷。
+ * 每次换主题（CurTheme 变了）就重建一次，否则夜间模式下背景还是米色。 */
+static HBRUSH SrcBgBrush(COLORREF color)
+{
+    if (s_srcBgBrush && s_srcBgColor == color) return s_srcBgBrush;
+    if (s_srcBgBrush) DeleteObject(s_srcBgBrush);
+    s_srcBgBrush = CreateSolidBrush(color);
+    s_srcBgColor = color;
+    return s_srcBgBrush;
+}
+
+/* 把搜索结果整理成待绘制的行，并把过长的书名/简介按像素宽度截断。
+ * 调用时机：搜索完成、窗口尺寸变化。滚动时刻意不调 —— 那里一条都不该重新测量。 */
+static void SrcBuildRows(int textW)
+{
+    s_srcRows.clear();
+    if (textW < S(40)) textW = S(40);
+    HDC dc = GetDC(g_hMain);
+    if (!dc) return;
+    HFONT old = (HFONT)SelectObject(dc, SrcTitleFont());
+    std::vector<BookSource>& srcs = SourceList();
+    for (size_t i = 0; i < s_srcHits.size(); i++) {
+        SrcRow r;
+        const WebBookHit& hit = s_srcHits[i];
+        if (hit.srcIdx >= 0 && hit.srcIdx < (int)srcs.size()) {
+            r.tag = L"[";
+            r.tag += srcs[(size_t)hit.srcIdx].name;
+            r.tag += L"]  ";
+        }
+        r.title = ClipToWidth(dc, r.tag + hit.title, textW);
+        if (!hit.desc.empty()) {
+            SelectObject(dc, s_uiFont);
+            r.desc = ClipToWidth(dc, hit.desc, textW);
+        }
+        s_srcRows.push_back(r);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(g_hMain, dc);
+}
+
+/* 画「搜全部源」这个开关片：左侧小方框 + 勾，右侧文字。
+ * 用自绘替掉 BS_AUTOCHECKBOX，是为了让勾选框的颜色跟着强调色走。 */
+static void DrawSrcToggle(HDC dc, const RECT& r, bool on, const std::wstring& label, UINT state)
+{
+    const Theme& th = CurTheme();
+    bool pressed = (state & ODS_SELECTED) != 0;
+
+    COLORREF fill = on ? UiMix(th.accent, th.card, 22) : (pressed ? th.hov : th.card);
+    UiRoundRect(dc, r, S(7), fill, on ? th.accent : th.line);
+
+    int box = S(14);
+    int by = r.top + ((r.bottom - r.top) - box) / 2;
+    RECT br = { r.left + S(9), by, r.left + S(9) + box, by + box };
+    UiRoundRect(dc, br, S(3), on ? th.accent : th.card, on ? th.accent : th.line);
+    if (on) {
+        /* 勾：两段折线，白色，压在强调色小方块上 */
+        HPEN pen = CreatePen(PS_SOLID, S(2), th.card);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        MoveToEx(dc, br.left + S(3), br.top + box / 2, nullptr);
+        LineTo(dc, br.left + box / 2 - S(1), br.bottom - S(4));
+        LineTo(dc, br.right - S(3), br.top + S(4));
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    }
+
+    HFONT oldFont = (HFONT)SelectObject(dc, s_uiFont);
+    int oldMode = SetBkMode(dc, TRANSPARENT);
+    COLORREF oldColor = SetTextColor(dc, on ? th.accent : th.fg);
+    RECT tr = r;
+    tr.left = br.right + S(8);
+    tr.right -= S(6);
+    DrawTextW(dc, label.c_str(), (int)label.size(), &tr,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SetTextColor(dc, oldColor);
+    SetBkMode(dc, oldMode);
+    SelectObject(dc, oldFont);
+}
+
+/* 画一行搜索结果：第一行书名（粗体），第二行简介（次要色，可能为空）。 */
+static void DrawSrcRow(HDC dc, const RECT& r, int idx, bool selected)
+{
+    const Theme& th = CurTheme();
+    FillRect(dc, &r, SrcBgBrush(th.card));
+    if (idx < 0 || idx >= (int)s_srcRows.size()) return;
+    const SrcRow& row = s_srcRows[(size_t)idx];
+
+    RECT inner = r;
+    inner.left += S(6);
+    inner.right -= S(6);
+    if (selected) {
+        UiRoundRect(dc, inner, S(6), UiMix(th.accent, th.card, 18), CLR_INVALID);
+        int bh = (inner.bottom - inner.top) - S(16);
+        if (bh > 0) {
+            RECT bar = { inner.left + S(5), inner.top + S(8), inner.left + S(9),
+                         inner.top + S(8) + bh };
+            HBRUSH bb = CreateSolidBrush(th.accent);
+            FillRect(dc, &bar, bb);
+            DeleteObject(bb);
+        }
+    }
+
+    int oldMode = SetBkMode(dc, TRANSPARENT);
+
+    /* 第一行：书名。左缩进给"选中竖条"让位（不选中也保持同样的缩进，避免跳动）。
+     * 没有简介的行让书名垂直居中，否则上方空一块、下方空一块，看着像漏了内容。 */
+    RECT t1 = r;
+    t1.left += S(18);
+    t1.right -= S(10);
+    if (row.desc.empty()) {
+        t1.top += S(2);
+        t1.bottom -= S(2);
+    } else {
+        t1.top += S(6);
+        t1.bottom = t1.top + S(20);
+    }
+    HFONT oldFont = (HFONT)SelectObject(dc, SrcTitleFont());
+    SetTextColor(dc, th.fg);
+    DrawTextW(dc, row.title.c_str(), (int)row.title.size(), &t1,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    /* 第二行：简介（没有就留白，行高不变，滚动时行位置才不会跳） */
+    if (!row.desc.empty()) {
+        RECT t2 = t1;
+        t2.top = t1.bottom + S(2);
+        t2.bottom = t2.top + S(18);
+        SelectObject(dc, s_uiFont);
+        SetTextColor(dc, th.dim);
+        DrawTextW(dc, row.desc.c_str(), (int)row.desc.size(), &t2,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    SelectObject(dc, oldFont);
+    SetBkMode(dc, oldMode);
 }
 
 /* 点「搜索」：问站点，把结果灌进列表。
@@ -4144,11 +4323,12 @@ static void SrcDoSearch(HWND dlg)
         return;
     }
 
-    bool all = s_srcAll ? (SendMessageW(s_srcAll, BM_GETCHECK, 0, 0) == BST_CHECKED) : false;
+    bool all = s_srcAllOn;
     if (all && SourceList().size() < 2) all = false;
 
     if (s_srcList) SendMessageW(s_srcList, LB_RESETCONTENT, 0, 0);
     s_srcHits.clear();
+    s_srcRows.clear();
 
     s_srcBusy = true;
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
@@ -4182,22 +4362,15 @@ static void SrcDoSearch(HWND dlg)
         return;
     }
     s_srcHits = hits;
-    std::vector<BookSource>& list = SourceList();
+
+    /* 列表只负责"有多少条"，显示什么交给 s_srcRows 自绘。
+     * 这里给每条塞一个空串：OWNERDRAWFIXED 下系统不保存文字，纯粹占位计数，
+     * 两千条结果也不需要分配两千份长字符串。 */
+    RECT lr;
+    GetClientRect(s_srcList ? s_srcList : dlg, &lr);
+    SrcBuildRows(lr.right - S(40));
     for (size_t i = 0; i < hits.size(); i++) {
-        std::wstring line;
-        /* 标出源名：全源模式下同一本书可能出现在多个源里（已按书名去重，但不同源
-         * 的书名只是"像"，不是"一样"），不标源的话用户分不清该下哪个 */
-        if (hits[i].srcIdx >= 0 && hits[i].srcIdx < (int)list.size()) {
-            line = L"[";
-            line += list[(size_t)hits[i].srcIdx].name;
-            line += L"] ";
-        }
-        line += hits[i].title;
-        if (!hits[i].desc.empty()) {
-            line += L"  ·  ";
-            line += hits[i].desc;
-        }
-        SendMessageW(s_srcList, LB_ADDSTRING, 0, (LPARAM)line.c_str());
+        SendMessageW(s_srcList, LB_ADDSTRING, 0, (LPARAM)L"");
     }
     SendMessageW(s_srcList, LB_SETCURSEL, 0, 0);
 }
@@ -4271,49 +4444,322 @@ static void SrcDoDownload(HWND dlg)
     }
 }
 
+/* 摆放对话框里的控件。所有坐标都过 S()，96 DPI 下就是设计稿的像素值；
+ * 列表与说明区按客户区高度伸缩，这样换了字体缩放也不会被裁掉。 */
+/* 画下拉框的一项（含"收起来时显示当前选中项"那一格，此时 itemID == -1）。
+ * 系统下拉框默认是白底黑字，在夜间配色里像贴了张纸，所以连它一起自绘。 */
+static void DrawComboItem(HDC dc, const RECT& r, const std::wstring& text, bool selected)
+{
+    const Theme& th = CurTheme();
+    RECT rr = r;
+    FillRect(dc, &rr, SrcBgBrush(selected ? UiMix(th.accent, th.card, 20) : th.card));
+
+    HFONT oldFont = (HFONT)SelectObject(dc, s_uiFont);
+    int oldMode = SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, selected ? th.accent : th.fg);
+    rr.left += S(6);
+    rr.right -= S(4);
+    DrawTextW(dc, text.c_str(), (int)text.size(), &rr,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SetBkMode(dc, oldMode);
+    SelectObject(dc, oldFont);
+}
+
+/* 结果列表为空时在空白处补一句提示。
+ * 列表是子窗口，父窗口画的字会被它盖住，所以只能挂在列表自己的 WM_PAINT 之后补画。 */
+static LRESULT CALLBACK SrcListSub(HWND h, UINT msg, WPARAM w, LPARAM l,
+                                   UINT_PTR id, DWORD_PTR ref)
+{
+    (void)id;
+    (void)ref;
+    LRESULT r = DefSubclassProc(h, msg, w, l);
+    if (msg == WM_PAINT && SendMessageW(h, LB_GETCOUNT, 0, 0) == 0) {
+        const Theme& th = CurTheme();
+        HDC dc = GetDC(h);
+        if (dc) {
+            RECT rc;
+            GetClientRect(h, &rc);
+            int oldMode = SetBkMode(dc, TRANSPARENT);
+            HFONT oldFont = (HFONT)SelectObject(dc, s_uiFont);
+            SetTextColor(dc, th.dim);
+            DrawTextW(dc, L"还没有搜索结果。输入书名后按回车，或点右边「搜索」。", -1, &rc,
+                      DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+            SelectObject(dc, oldFont);
+            SetBkMode(dc, oldMode);
+            ReleaseDC(h, dc);
+        }
+    }
+    return r;
+}
+
+/* 输入框的回车 / ESC：回车直接搜，ESC 直接关窗。
+ * 这个对话框不是真正的 dialog 资源，IsDialogMessageW 找不到"默认按钮"（没有 DM_GETDEFID），
+ * 所以回车不会自动触发「搜索」。子类化一下最省事，也符合"输入完就回车"的习惯。 */
+static LRESULT CALLBACK SrcEditSub(HWND h, UINT msg, WPARAM w, LPARAM l,
+                                   UINT_PTR id, DWORD_PTR ref)
+{
+    (void)id;
+    (void)ref;
+    if (msg == WM_KEYDOWN) {
+        if (w == VK_RETURN) {
+            HWND dlg = GetParent(h);
+            if (dlg) SrcDoSearch(dlg);
+            return 0;
+        }
+        if (w == VK_ESCAPE) {
+            HWND dlg = GetParent(h);
+            if (dlg) DestroyWindow(dlg);
+            return 0;
+        }
+    }
+    return DefSubclassProc(h, msg, w, l);
+}
+
+static void SrcLayout(HWND h)
+{
+    if (!h) return;
+    RECT rc;
+    GetClientRect(h, &rc);
+    const int W = rc.right, H = rc.bottom;
+    if (W <= 0 || H <= 0) return;
+
+    /* 第一行：书源标签 + 下拉框 + 「搜全部源」开关 + 「管理…」 */
+    int y1 = S(44), h1 = S(28);
+    if (s_srcCombo) MoveWindow(s_srcCombo, S(62), y1, S(200), S(260), TRUE);
+    if (s_srcAll) MoveWindow(s_srcAll, S(272), y1, S(106), h1, TRUE);
+    if (HWND mgr = GetDlgItem(h, SRC_MGR)) MoveWindow(mgr, S(386), y1, S(96), h1, TRUE);
+
+    /* 第二行：关键词输入框 + 「搜索」 */
+    int y2 = S(82), h2 = S(32);
+    int editX = S(88);
+    int editW = W - editX - S(18) - S(88) - S(8);
+    if (editW < S(120)) editW = S(120);
+    if (s_srcEdit) {
+        MoveWindow(s_srcEdit, editX, y2, editW, h2, TRUE);
+        s_rcEditFrame.left = editX - 1;
+        s_rcEditFrame.top = y2 - 1;
+        s_rcEditFrame.right = editX + editW + 1;
+        s_rcEditFrame.bottom = y2 + h2 + 1;
+    }
+    if (HWND b = GetDlgItem(h, SRC_SEARCH)) MoveWindow(b, W - S(18) - S(88), y2, S(88), h2, TRUE);
+
+    /* 结果列表：上边留一行说明、下边留说明文字 + 两个按钮 */
+    int listY = S(124);
+    int listH = H - listY - S(108);
+    if (listH < S(80)) listH = S(80);
+    if (s_srcList) {
+        MoveWindow(s_srcList, S(18), listY, W - S(36), listH, TRUE);
+        s_rcListFrame.left = S(18) - 1;
+        s_rcListFrame.top = listY - 1;
+        s_rcListFrame.right = W - S(18) + 1;
+        s_rcListFrame.bottom = listY + listH + 1;
+    }
+
+    /* 底部按钮 */
+    int by = H - S(58), bh = S(34);
+    if (HWND b = GetDlgItem(h, SRC_DOWN)) MoveWindow(b, S(18), by, S(152), bh, TRUE);
+    if (HWND b = GetDlgItem(h, SRC_CLOSE)) MoveWindow(b, W - S(18) - S(84), by, S(84), bh, TRUE);
+}
+
+/* 画整个对话框：底色、顶部说明、两个行标签、输入框与列表的 1px 描边、底部提示。
+ * 双缓冲 + WS_CLIPCHILDREN，拖动滚动条时不会整块闪。 */
+static void SrcPaint(HWND h)
+{
+    const Theme& th = CurTheme();
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) { EndPaint(h, &ps); return; }
+
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+    FillRect(mem, &rc, SrcBgBrush(th.bg));
+
+    HFONT oldFont = (HFONT)SelectObject(mem, s_uiFont);
+    int oldMode = SetBkMode(mem, TRANSPARENT);
+
+    /* 顶部一行说明（标题交给窗口标题栏，这里只放"怎么用"） */
+    SetTextColor(mem, th.dim);
+    RECT hr0 = { S(18), S(12), rc.right - S(18), S(12) + S(24) };
+    DrawTextW(mem, L"输入书名或作者 → 选一本书 → 下载整本（书源规则在「管理…」里改）", -1, &hr0,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    /* 两个行标签 */
+    RECT l1 = { S(18), S(44), S(60), S(44) + S(28) };
+    DrawTextW(mem, L"书源", -1, &l1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT l2 = { S(18), S(82), S(86), S(82) + S(32) };
+    DrawTextW(mem, L"书名或作者", -1, &l2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    /* 空列表时给一句提示：列表是子窗口，父窗口画的字会被盖住，
+     * 所以那句话挪到 SrcListSub 里补画（见上）。 */
+
+    /* 底部提示：单行，超出用省略号，别跟按钮抢位置 */
+    SetTextColor(mem, th.dim);
+    RECT hr = { S(18), rc.bottom - S(96), rc.right - S(18), rc.bottom - S(66) };
+    DrawTextW(mem, L"整本几十到一两千章；进度在主窗口状态栏，ESC 取消。勾「搜全部源」会同时问所有源。",
+              -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    /* 输入框与列表的描边：控件本身去了 CLIENTEDGE，这里补一圈细线 */
+    HBRUSH lineBr = CreateSolidBrush(th.line);
+    FrameRect(mem, &s_rcEditFrame, lineBr);
+    FrameRect(mem, &s_rcListFrame, lineBr);
+    DeleteObject(lineBr);
+
+    SetBkMode(mem, oldMode);
+    SelectObject(mem, oldFont);
+
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
 static LRESULT CALLBACK SourceBoxProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     switch (msg) {
     case WM_CREATE: {
-        /* 第一行：选书源 + 搜全部源 + 管理按钮。书源可以随时换，所以放在最上面 */
-        CreateWindowExW(0, L"STATIC", L"书源：", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                        S(16), S(20), S(50), S(20), h, nullptr, nullptr, nullptr);
-        s_srcCombo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+        /* 第一行：书源下拉框 + 「搜全部源」开关 + 「管理…」 */
+        s_srcCombo = CreateWindowExW(0, L"COMBOBOX", L"",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
-                                     CBS_DROPDOWNLIST,
-                                     S(70), S(16), S(200), S(220), h, (HMENU)SRC_COMBO, nullptr, nullptr);
-        s_srcAll = CreateWindowExW(0, L"BUTTON", L"搜全部源", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                   S(280), S(18), S(110), S(24), h, (HMENU)SRC_ALL, nullptr, nullptr);
-        if (s_srcAll && SrcAllEnabled()) SendMessageW(s_srcAll, BM_SETCHECK, BST_CHECKED, 0);
-        CreateWindowExW(0, L"BUTTON", L"管理(&M)...", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                        S(400), S(16), S(90), S(26), h, (HMENU)SRC_MGR, nullptr, nullptr);
+                                     CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
+                                     S(62), S(44), S(200), S(260), h, (HMENU)SRC_COMBO, nullptr, nullptr);
+        s_srcAllOn = SrcAllEnabled();
+        s_srcAll = CreateWindowExW(0, L"BUTTON", L"搜全部源",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                   S(276), S(46), S(104), S(28), h, (HMENU)SRC_ALL, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"管理(&M)…",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                        S(390), S(46), S(96), S(28), h, (HMENU)SRC_MGR, nullptr, nullptr);
         SrcRefillCombo();
 
         /* 第二行：关键词 + 搜索 */
-        CreateWindowExW(0, L"STATIC", L"书名或作者：", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                        S(16), S(56), S(200), S(20), h, nullptr, nullptr, nullptr);
-        s_srcEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        s_srcEdit = CreateWindowExW(0, L"EDIT", L"",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                    S(16), S(80), S(420), S(26), h, (HMENU)SRC_EDIT, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"搜索(&S)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                        S(448), S(80), S(86), S(26), h, (HMENU)SRC_SEARCH, nullptr, nullptr);
-        s_srcList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                    S(18), S(92), S(400), S(32), h, (HMENU)SRC_EDIT, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"搜索(&S)",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
+                        S(0), S(92), S(88), S(32), h, (HMENU)SRC_SEARCH, nullptr, nullptr);
+
+        /* 结果列表：OWNERDRAWFIXED（行高固定 → 滚动时不必逐条测量），
+         * 不加 LBS_HASSTRINGS：条目文字由 s_srcRows 提供，控件里只存条数。 */
+        s_srcList = CreateWindowExW(0, L"LISTBOX", L"",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
-                                    LBS_NOINTEGRALHEIGHT | LBS_NOTIFY,
-                                    S(16), S(116), S(552), S(250), h, (HMENU)SRC_LIST, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"下载并打开(&D)", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                        S(16), S(374), S(140), S(30), h, (HMENU)SRC_DOWN, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                        S(496), S(374), S(72), S(30), h, (HMENU)SRC_CLOSE, nullptr, nullptr);
-        CreateWindowExW(0, L"STATIC",
-                        L"书源可以换（「管理…」里能改规则、加新站、导入导出）。勾上「搜全部源」"
-                        L"会把所有书源同时问一遍。整本少则几十章、多则一两千章，下载时进度"
-                        L"显示在主窗口状态栏，按 ESC 可取消。",
-                        WS_CHILD | WS_VISIBLE | SS_LEFT,
-                        S(16), S(410), S(552), S(74), h, nullptr, nullptr, nullptr);
+                                    LBS_OWNERDRAWFIXED | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                                    S(18), S(140), S(520), S(240), h, (HMENU)SRC_LIST, nullptr, nullptr);
+
+        CreateWindowExW(0, L"BUTTON", L"下载并打开(&D)",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                        S(18), S(0), S(152), S(34), h, (HMENU)SRC_DOWN, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"关闭",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                        S(0), S(0), S(84), S(34), h, (HMENU)SRC_CLOSE, nullptr, nullptr);
+
+        SrcLayout(h);
+        s_srcRows.clear();
+        /* 直接 CreateWindowExW 建出来的控件不会自动继承界面字体，
+         * 下拉框里会变成系统的 9pt 宋体，与按钮文字大小对不上 —— 手动设一次。 */
+        if (s_srcCombo) {
+            SendMessageW(s_srcCombo, WM_SETFONT, (WPARAM)s_uiFont, TRUE);
+            /* 自绘下拉框必须自己定条目高度，否则系统按默认字体算，选中项会被裁掉半行 */
+            SendMessageW(s_srcCombo, CB_SETITEMHEIGHT, (WPARAM)-1, S(24));
+            SendMessageW(s_srcCombo, CB_SETITEMHEIGHT, (WPARAM)0, S(24));
+        }
+        if (s_srcEdit) SendMessageW(s_srcEdit, WM_SETFONT, (WPARAM)s_uiFont, TRUE);
+        if (s_srcList) SetWindowSubclass(s_srcList, SrcListSub, 1, 0);
+        if (s_srcEdit) SetWindowSubclass(s_srcEdit, SrcEditSub, 2, 0);
         if (s_srcEdit) SetFocus(s_srcEdit);
         return 0;
     }
+    case WM_SIZE:
+        SrcLayout(h);
+        if (s_srcList) {
+            RECT lr;
+            GetClientRect(s_srcList, &lr);
+            SrcBuildRows(lr.right - S(24));
+        }
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;               /* 背景全部在 WM_PAINT 里画，避免先擦一遍再画（闪） */
+    case WM_PAINT:
+        SrcPaint(h);
+        return 0;
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)l;
+        if (!mis) break;
+        if ((int)mis->CtlID == SRC_LIST) {
+            mis->itemHeight = (UINT)SrcRowH();
+            return TRUE;
+        }
+        if ((int)mis->CtlID == SRC_COMBO) {
+            mis->itemHeight = (UINT)S(24);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)l;
+        if (!dis) break;
+        int id = (int)dis->CtlID;
+        if (id == SRC_LIST) {
+            DrawSrcRow(dis->hDC, dis->rcItem, (int)dis->itemID,
+                       (dis->itemState & ODS_SELECTED) != 0);
+            return TRUE;
+        }
+        if (id == SRC_COMBO) {
+            /* 取文字必须用 CB_GETLBTEXT：COMBOBOX 不认 LISTBOX 那套 LB_GETTEXT
+             * （用错了会静默返回空串，选中项就是一片空白）。
+             * itemID == -1 表示"收起来时显示选中项"那一格，此时按 CB_GETCURSEL 取。 */
+            std::wstring txt;
+            int item = (int)dis->itemID;
+            if (item < 0) item = (int)SendMessageW(dis->hwndItem, CB_GETCURSEL, 0, 0);
+            if (item >= 0) {
+                int len = (int)SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, (WPARAM)item, 0);
+                if (len > 0) {
+                    std::vector<wchar_t> b((size_t)len + 2, 0);
+                    SendMessageW(dis->hwndItem, CB_GETLBTEXT, (WPARAM)item, (LPARAM)&b[0]);
+                    txt = &b[0];
+                }
+            }
+            DrawComboItem(dis->hDC, dis->rcItem, txt, (dis->itemState & ODS_SELECTED) != 0);
+            return TRUE;
+        }
+        if (id == SRC_ALL) {
+            DrawSrcToggle(dis->hDC, dis->rcItem, s_srcAllOn, L"搜全部源", dis->itemState);
+            return TRUE;
+        }
+        if (id == SRC_MGR || id == SRC_SEARCH || id == SRC_DOWN || id == SRC_CLOSE) {
+            wchar_t txt[64];
+            txt[0] = 0;
+            GetWindowTextW(dis->hwndItem, txt, 64);
+            DrawMiniButton(dis->hDC, dis->rcItem, txt, dis->itemState);
+            return TRUE;
+        }
+        break;
+    }
+    /* 输入框 / 下拉列表 / 下拉框本体都跟着纸感配色走，别露出一块系统白 */
+    case WM_CTLCOLOREDIT: {
+        const Theme& th = CurTheme();
+        SetTextColor((HDC)w, th.fg);
+        SetBkColor((HDC)w, th.card);
+        return (LRESULT)SrcBgBrush(th.card);
+    }
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORSTATIC: {
+        const Theme& th = CurTheme();
+        SetTextColor((HDC)w, th.fg);
+        SetBkColor((HDC)w, th.card);
+        return (LRESULT)SrcBgBrush(th.card);
+    }
+    /* IsDialogMessageW 靠 DM_GETDEFID 找"回车应该等于点哪个按钮"。
+     * 这是个纯 CreateWindowExW 出来的窗口，没有 dialog 资源，必须自己回答，
+     * 否则焦点在输入框里按回车什么都不会发生。 */
+    case WM_USER + 0:                        /* DM_GETDEFID */
+        return MAKELONG(SRC_SEARCH, 0x534B); /* 0x534B = DC_HASDEFID */
     case WM_COMMAND:
         NrTrace(L"SRC dlg cmd id=%d code=%d", (int)LOWORD(w), (int)HIWORD(w));
         switch (LOWORD(w)) {
@@ -4326,10 +4772,11 @@ static LRESULT CALLBACK SourceBoxProc(HWND h, UINT msg, WPARAM w, LPARAM l)
             SrcRefillCombo();
             return 0;
         case SRC_ALL:
-            /* 记住开关：下次打开书源搜索时还是上次的选择 */
-            if (HIWORD(w) == BN_CLICKED && s_srcAll) {
-                bool on = SendMessageW(s_srcAll, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                IniSetInt(L"src", L"all", on ? 1 : 0);
+            /* 自绘开关：点一下就切换，并把选择记进 ini（下次打开还是上次的样子） */
+            if (HIWORD(w) == BN_CLICKED) {
+                s_srcAllOn = !s_srcAllOn;
+                IniSetInt(L"src", L"all", s_srcAllOn ? 1 : 0);
+                if (s_srcAll) InvalidateRect(s_srcAll, nullptr, FALSE);
             }
             return 0;
         case SRC_COMBO:
@@ -4355,6 +4802,8 @@ static LRESULT CALLBACK SourceBoxProc(HWND h, UINT msg, WPARAM w, LPARAM l)
         s_srcList = nullptr;
         s_srcCombo = nullptr;
         s_srcAll = nullptr;
+        s_srcRows.clear();
+        if (s_srcBgBrush) { DeleteObject(s_srcBgBrush); s_srcBgBrush = nullptr; s_srcBgColor = CLR_INVALID; }
         return 0;
     }
     return DefWindowProcW(h, msg, w, l);
@@ -4745,7 +5194,7 @@ void UiSourceSearch()
         wc.lpfnWndProc = SourceBoxProc;
         wc.hInstance = hi;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hbrBackground = nullptr;   /* 背景自己在 WM_PAINT 里画，别让系统先刷一遍灰底 */
         wc.lpszClassName = L"NRSourceBox";
         RegisterClassExW(&wc);
         s_srcReady = true;
@@ -4753,18 +5202,21 @@ void UiSourceSearch()
     if (SourceList().empty()) SourceLoad();   /* 第一次用：把内置源读/写进 ini */
 
     s_srcHits.clear();
+    s_srcRows.clear();
     s_srcOpenPath.clear();
     s_srcBusy = false;
+    s_srcAllOn = SrcAllEnabled();
 
     RECT wr;
     GetWindowRect(g_hMain, &wr);
-    int wpx = S(600), hpx = S(536);
+    int wpx = S(640), hpx = S(560);
     int x = (wr.left + wr.right - wpx) / 2;
     int y = (wr.top + wr.bottom - hpx) / 2;
 
+    /* WS_CLIPCHILDREN：重画父窗口时不覆盖子控件区域，滚动列表时不会带着整块背景闪 */
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"NRSourceBox",
-                               L"书源搜索（输入书名，下载整本）",
-                               WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               L"书源搜索",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_VISIBLE,
                                x, y, wpx, hpx, g_hMain, nullptr, hi, nullptr);
     if (!dlg) return;
 
@@ -4774,6 +5226,14 @@ void UiSourceSearch()
 
     MSG msg;
     while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        /* 回车 = 搜索、ESC = 关窗：这两下在这里先截住。
+         * 原因：真实对话框里 IsDialogMessageW 会按 DM_GETDEFID 把回车转给默认按钮，
+         * 我们这个"伪对话框"没有 dialog 资源，实测回车会被它吞掉、什么都不发生。
+         * 与其和框架较劲，不如在消息循环里显式处理 —— 行为确定，也好调试。 */
+        if (msg.hwnd == s_srcEdit && msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_RETURN) { SrcDoSearch(dlg); continue; }
+            if (msg.wParam == VK_ESCAPE) { DestroyWindow(dlg); continue; }
+        }
         if (!IsDialogMessageW(dlg, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

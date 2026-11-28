@@ -1,13 +1,13 @@
 # 小说阅读器 NovelReader
 
 一个**单文件、免安装、零依赖**的 Windows 小说阅读器。用 C++17 + Win32 从零写成，
-**1089 KB** 一个 exe，双击就能用，不写注册表、不装运行库、不需要联网。
+**1111 KB** 一个 exe，双击就能用，不写注册表、不装运行库、不需要联网。
 
 支持 **TXT / EPUB / PDF / DOCX / HTML / Markdown**，自动识别章节，全文搜索，
 记忆阅读位置，自动下滑，书签，换字体，自定义配色，还能直接把网页小说抓成本地书。
 
-![版本](https://img.shields.io/badge/version-1.8.2-blue)
-![体积](https://img.shields.io/badge/size-1089%20KB-brightgreen)
+![版本](https://img.shields.io/badge/version-1.8.3-blue)
+![体积](https://img.shields.io/badge/size-1111%20KB-brightgreen)
 ![平台](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-lightgrey)
 ![依赖](https://img.shields.io/badge/dependencies-none-success)
 ![许可](https://img.shields.io/badge/license-MIT-orange)
@@ -18,9 +18,9 @@
 
 到 [Releases](https://github.com/chenzy0623/NovelReader/releases) 下载最新版：
 
-- **[NovelReader-1.8.2-win64.zip](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.2/NovelReader-1.8.2-win64.zip)**（推荐，含使用说明和示例小说）
-- [单个 NovelReader.exe](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.2/NovelReader.exe)（只要程序本体）
-- **[NovelReader-1.8.2.apk](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.2/NovelReader-1.8.2.apk)**（安卓端，69 KB，Android 5.0+ 直接装）
+- **[NovelReader-1.8.3-win64.zip](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.3/NovelReader-1.8.3-win64.zip)**（推荐，含使用说明和示例小说）
+- [单个 NovelReader.exe](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.3/NovelReader.exe)（只要程序本体）
+- **[NovelReader-1.8.3.apk](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.3/NovelReader-1.8.3.apk)**（安卓端，69 KB，Android 5.0+ 直接装）
 
 解压任意目录，双击 `NovelReader.exe` 即可。**绿色版**：阅读进度存在 exe 同目录的
 `NovelReader.ini`（目录不可写时自动改用 `%APPDATA%\NovelReader\`），删掉 ini 就等于恢复出厂。
@@ -152,6 +152,31 @@ EPUB：
 - **状态栏**：书名 / 章节 / 进度三段，底部一条通栏进度线；自动下滑时右侧多一个 `▸自动 4`。
 - **搜索条**：输入框和三个按钮都跟着配色走，没有系统灰和立体边框。
 - 菜单栏被拿掉了（系统灰条在夜间配色下是全场唯一亮色），改成「菜单」按钮 + 右键弹出的弹出式菜单。
+
+---
+
+## 1.8.3：抓取提速 + 书源搜书窗重做
+
+### 抓整本快了三倍多
+
+以前是"一页一页排队抓"，一千章要十几分钟。现在改成**一次让 curl 并发抓一批**：
+
+- 实测同一个站、同一批 24 章：顺序抓 55.6 秒（2.32 秒/章），并发 12 一路 15.3 秒（0.64 秒/章），
+  **3.6 倍**，两次抓到的字数一模一样（没有漏章、没有串页）；
+- 并发上限默认 12，站点开始拒绝（403/429）时自动往下降到 4，后面一直按降下来的值走，不硬冲；
+- 每批只起一个 `curl.exe` 进程（`--parallel`），批里失败的页再补一轮，还剩的才回到"系统代理 → 直连 → curl"的老通道；
+- 下载期间界面照样能重画（每批等的时候会 `UpdateWindow`），`Esc` 取消最多 5 秒内生效；
+- 排障开关：给它 `NR_FETCH_SEQ=1` 环境变量就退回"一次一页"，方便对比到底是网络慢还是并发没生效。
+
+### 书源搜书窗重新画过
+
+![书源搜索](screenshots/24-source-search.png)
+
+- 整窗换成纸感卡片配色，和主界面一套；下拉框、按钮、勾选开关全部自绘；
+- 列表改成自绘行：书名一行、简介一行（没简介的自动垂直居中），选中是圆角色块 + 左侧强调色竖条；
+- **拖动不卡了**：每行的截断文字在结果出来时就算好缓存起来，滚动时不再逐行测量，
+  实测 200 条结果逐行滚动 **8.6 毫秒/行**（约 116 行/秒，跟手）；
+- 回车直接搜、`Esc` 直接关；空列表有提示；底部提示合并成一行，不再和按钮打架。
 
 ---
 
@@ -506,7 +531,7 @@ PDF / EPUB / DOCX / HTML / Markdown 会**先抽出纯文本**，再走同一套�
 手机上的阅读进度会写进电脑上的同一份 `NovelReader.ini`，所以两边天然同步；
 回到电脑按 `Ctrl+Shift+G` 直接跳到手机读到的地方。
 
-> 1.7.0 起也提供了安卓 APK（`NovelReader-1.8.2.apk`，纯粹的同步 + 阅读客户端）。
+> 1.7.0 起也提供了安卓 APK（`NovelReader-1.8.3.apk`，纯粹的同步 + 阅读客户端）。
 > 网页方案仍然保留：不用装东西、不受应用商店限制，临时借用别人的手机最省事。
 
 ---
@@ -561,7 +586,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File android\build_apk.ps1
 ```
 
 不用 Gradle：脚本按 `aapt2 compile/link → javac → d8 → zipalign → apksigner` 的手工流程拼出
-`build\NovelReader-1.8.2.apk`，需要 `E:\Android\` 下的 JDK 17 + SDK build-tools（见 `dist\Android开发环境说明.txt`）。
+`build\NovelReader-1.8.3.apk`，需要 `E:\Android\` 下的 JDK 17 + SDK build-tools（见 `dist\Android开发环境说明.txt`）。
 
 ---
 

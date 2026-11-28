@@ -12,10 +12,10 @@
 
 #define NR_VERSION_MAJOR 1
 #define NR_VERSION_MINOR 8
-#define NR_VERSION_PATCH 2
+#define NR_VERSION_PATCH 3
 
 /* 显示用字符串，例如 L"1.8.2" */
-#define NR_VERSION_STR L"1.8.2"
+#define NR_VERSION_STR L"1.8.3"
 
 /* 比较用的整数：主*10000 + 次*100 + 修订。
  * 只为了"谁更新"这种比较，别拿它做位运算。 */

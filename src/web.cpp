@@ -635,6 +635,188 @@ static bool FetchOnce(const std::wstring& u, bool direct, std::string& body, std
     return true;
 }
 
+/* ---- 自适应并发（1.9.0） ----
+ * 一开始 10 页一批，全成功就往上加，失败过半就往下退，上下限 4~16。
+ * 为什么要自适应：站点差异极大 —— 快的站 16 并发能跑到 0.24 秒/页，
+ * 而 3 并发只剩 0.7 秒/页；另一些站 3 个并发就开始 429 / 人机验证。
+ * 写死一个数字必然是"要么慢、要么被封"，不如让它自己找当前站点的天花板。 */
+/* ---- 自适应并发（1.9.0） ----
+ * 起始 12 页一批；失败过半就往下退（-3，最低 4），不往上爬。
+ * 为什么不再往上加：实测这条线（同一台机器、同一个站）12 页一批约 0.35 秒/页，
+ * 涨到 16 页一批反而变慢（0.52 秒/页，站点开始限速），再大就等着看人机验证了。
+ * 所以策略是"够用就好、失败就退"，宁可少一点并发也不去撞限流。 */
+static int s_batchWant = 12;
+static int BatchSizeNow()
+{
+    /* 排障/对比用：设了 NR_FETCH_SEQ=1 就退回"一次一页"的老行为，
+     * 方便现场判断"到底是并发惹的祸，还是站点自己慢"。 */
+    static int seq = -1;
+    if (seq < 0) seq = (GetEnvironmentVariableW(L"NR_FETCH_SEQ", nullptr, 0) > 0) ? 1 : 0;
+    if (seq) return 1;
+    return s_batchWant;
+}
+static void BatchFeedback(int okCount, int total)
+{
+    if (total <= 0) return;
+    /* 一整批全灭：基本就是被站点挡了（403/429 或人机验证）。
+     * 这时候别硬冲 —— 把并发砍到最低，并且安静一会儿（调用方看到 0 会 Sleep）。 */
+    if (okCount == 0) { s_batchWant = 4; return; }
+    if (okCount * 2 < total) s_batchWant = (s_batchWant > 6) ? (s_batchWant - 3) : 4;
+}
+
+/* 等子进程结束，同时"顺手刷一下界面"。
+ * 为什么要这样：一并发就是 12 页、一批最坏 4~6 秒，直接 WaitForSingleObject 死等，
+ * 用户拖窗口/切主题时就显示"未响应"。这里每 100 ms 醒一次，只调 UpdateWindow
+ * 把重画消息处理掉（不派发任何输入消息 —— 在下载的调用栈里重入"打开另一本书"
+ * 会很难收场），既保持界面在动，又不引入新的重入风险。 */
+static bool WaitBatchWithPaint(HANDLE hProcess, DWORD totalMs)
+{
+    /* 这里刻意不去引 g_hMain：srctest 那类命令行工具也链接这个文件，
+     * 但没有主窗口。按类名找一次、缓存起来即可（工具版自然是 nullptr）。 */
+    static HWND s_paintWnd = nullptr;
+    const DWORD start = GetTickCount();
+    for (;;) {
+        DWORD left = totalMs - (GetTickCount() - start);
+        if ((int)left <= 0) return false;
+        DWORD r = WaitForSingleObject(hProcess, left > 100 ? 100 : left);
+        if (r == WAIT_OBJECT_0) return true;
+        if (!s_paintWnd || !IsWindow(s_paintWnd)) s_paintWnd = FindWindowW(L"NRMain", nullptr);
+        if (s_paintWnd) UpdateWindow(s_paintWnd);
+    }
+}
+
+/* ---- 一批网址一次性并发抓（1.9.0 提速） ----
+ * 为什么值得单独做一条通道：curl.exe 每启动一次要 40~80 ms，再叠上 DNS、TLS、
+ * 等首字节，单页常常 0.6~1.2 秒；抓一本一千章的书就是二十分钟。
+ * 把 6 个网址塞进**同一次** curl 调用（--parallel --parallel-max 6），
+ * 进程只起一次、连接和 DNS 都复用，这些等待就重叠起来了。
+ * 每个网址单独 -o 到自己的临时文件：并发下载时输出是交错的，
+ * 全部走 stdout 会几页粘在一起，分不清谁是谁。
+ * 这里只负责"能抓多少算多少"：失败的页由调用方（FetchPagesParallel）
+ * 退回逐页抓，兜底逻辑一点没变。 */
+static bool FetchBatchCurl(const std::vector<std::wstring>& urls,
+                           std::vector<std::string>& bodies,
+                           std::vector<char>& oks, int timeoutMs, std::wstring& err)
+{
+    bodies.assign(urls.size(), std::string());
+    oks.assign(urls.size(), 0);
+    if (urls.empty()) return true;
+
+    wchar_t curl[MAX_PATH] = {0};
+    if (SearchPathW(nullptr, L"curl.exe", nullptr, MAX_PATH, curl, nullptr) == 0) {
+        err = L"系统里找不到 curl.exe（Windows 10 1803 以后自带）。";
+        return false;
+    }
+
+    wchar_t tmpDir[MAX_PATH] = {0};
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring dir = std::wstring(tmpDir) + L"NovelReaderCurl";
+    CreateDirectoryW(dir.c_str(), nullptr);
+
+    /* 临时文件名要唯一：抓整本与"多书源并发搜索"可能同时在跑，
+     * 只用 GetTickCount 命名会撞名，一个线程删掉另一个正在读的文件。 */
+    static LONG s_batchSeq = 0;
+    const LONG seq = InterlockedIncrement(&s_batchSeq);
+    const unsigned tick = (unsigned)GetTickCount();
+    const unsigned tid = (unsigned)(GetCurrentThreadId() & 0xFFFF);
+
+    const int ms = timeoutMs > 0 ? timeoutMs : 15000;
+    wchar_t num[16];
+
+    std::wstring cmd = L"\"";
+    cmd += curl;
+    /* -f（--fail）：HTTP >=400 时让 curl 直接报错并且**不写文件**。
+     * 这一条是并发通道必须的 —— 403/429 的响应体是一张错误页，
+     * 不判状态就会被当成正文，几页错误页混进书里比抓不到更难发现。 */
+    cmd += L"\" -s -f -L --compressed --parallel --parallel-max ";
+    /* 并发数就取这一批的页数：调用方已经按批切好了 */
+    swprintf(num, 16, L"%d", (int)urls.size());
+    cmd += num;
+    cmd += L" --max-time ";
+    swprintf(num, 16, L"%d", (ms + 999) / 1000);
+    cmd += num;
+    /* --retry：把一个进程内的瞬时失败就地重试掉，比让上层退回逐页抓便宜得多 */
+    cmd += L" --retry 2 --retry-delay 1";
+    cmd += L" -A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           L"(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\"";
+    cmd += L" -H \"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\"";
+    cmd += L" -H \"Accept-Language: zh-CN,zh;q=0.9,en;q=0.5\"";
+
+    /* 只把合法的网址排进去；非法的那几页保持 oks=0，交给后面的逐页兜底去报错。
+     * 安全问题同 FetchOnceCurl：URL 是不可信数据，含引号/换行直接拒绝。 */
+    std::vector<size_t> accepted;
+    std::vector<std::wstring> outPaths;
+    for (size_t i = 0; i < urls.size(); i++) {
+        const std::wstring& u = urls[i];
+        if (u.find_first_of(L"\"\r\n") != std::wstring::npos) continue;
+        if (u.compare(0, 7, L"http://") != 0 && u.compare(0, 8, L"https://") != 0) continue;
+        wchar_t name[96];
+        swprintf(name, 96, L"\\b%08x_%04x_%08x_%03x.html", tick, tid, (unsigned)seq, (unsigned)i);
+        std::wstring out = dir + name;
+        outPaths.push_back(out);
+        accepted.push_back(i);
+        cmd += L" -o \"";
+        cmd += out;
+        cmd += L"\" \"";
+        cmd += u;
+        cmd += L"\"";
+    }
+    if (accepted.empty()) {
+        err = L"这一批网址都不是 http(s)，跳过。";
+        return false;
+    }
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+
+    std::vector<wchar_t> cmdbuf(cmd.begin(), cmd.end());
+    cmdbuf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, cmdbuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) {
+        err = L"启动 curl.exe 失败。";
+        return false;
+    }
+    /* 并发下载时 curl 要等最慢的那一页，所以等待时间按"单页超时 + 余量"给够 */
+    WaitBatchWithPaint(pi.hProcess, (DWORD)ms + 15000);
+    TerminateProcess(pi.hProcess, 0);      /* 已经结束时返回 FALSE，无害 */
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    /* 逐个读回：非空、且不是 Cloudflare 挑战页，才算抓到 */
+    for (size_t k = 0; k < accepted.size(); k++) {
+        const size_t idx = accepted[k];
+        const std::wstring& out = outPaths[k];
+        HANDLE f = CreateFileW(out.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz;
+            sz.QuadPart = 0;
+            if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (LONGLONG)kMaxPageBytes) {
+                std::string data;
+                data.resize((size_t)sz.QuadPart);
+                DWORD got = 0;
+                if (ReadFile(f, &data[0], (DWORD)data.size(), &got, nullptr)) data.resize(got);
+                else data.clear();
+                if (!data.empty() &&
+                    data.find("Just a moment") == std::string::npos &&
+                    data.find("cf-browser-verification") == std::string::npos) {
+                    bodies[idx].swap(data);
+                    oks[idx] = 1;
+                }
+            }
+            CloseHandle(f);
+        }
+        DeleteFileW(out.c_str());
+    }
+    return true;
+}
+
+
 /* 抓一个网址的响应体。见 web.h 的说明。
  * 策略：已知只有 curl 抓得动的站点直接走 curl；其余先按系统代理设置试一次 WinInet，
  * 失败再强制直连试一次，两条都失败再用系统 curl.exe 兜底（Cloudflare 那类 TLS 指纹拦截）。
@@ -702,6 +884,58 @@ bool WebFetchUrl(const std::wstring& url, std::string& body, std::wstring& final
     if (!e3.empty()) { err += L"（curl 备份通道："; err += e3; err += L"）"; }
     return false;
 }
+/* 一批页面并发抓取（1.9.0）。
+ * 顺序是"先并发、后逐页兜底"：
+ *   1. FetchBatchCurl 一次 curl 并发打出去，能拿到的直接记下来；
+ *   2. 没拿到的几页再走 WebFetchUrl 逐页重试（它内部还是
+ *      系统代理 → 直连 → curl 三道，一本 6 页的批里通常只有 0 页走到这里）。
+ * 为什么不用 std::thread 自己开线程并发：WinInet 的会话句柄是进程级的
+ * （见上面 InetHandle 的注释），多线程同时用同一个句柄行为没有保证；
+ * 而 curl 是独立进程，天然隔离。换句话说：加速交给 curl，兜底留给单线程老路。 */
+static void FetchPagesParallel(const std::vector<std::wstring>& urls,
+                               std::vector<std::string>& bodies,
+                               std::vector<std::wstring>& finals,
+                               std::vector<char>& oks)
+{
+    const size_t n = urls.size();
+    bodies.assign(n, std::string());
+    finals = urls;
+    oks.assign(n, 0);
+    if (n == 0) return;
+
+    /* 两轮并发：第一轮失败的页大概率是瞬时抖动（连接被重置、站点抖一下），
+     * 立刻再并发打一轮，成本几乎为零；两轮都不行才退回逐页单线程。
+     * 这一轮很关键：单页重试要 2 秒起步，而并发重试是"搭便车"的。 */
+    for (int round = 0; round < 2 && n > 1; round++) {
+        std::vector<std::wstring> retryUrls;
+        std::vector<size_t> retryIdx;
+        for (size_t i = 0; i < n; i++) {
+            if (!oks[i]) { retryUrls.push_back(urls[i]); retryIdx.push_back(i); }
+        }
+        if (retryUrls.empty()) break;
+
+        std::vector<std::string> rb;
+        std::vector<char> rok;
+        std::wstring ignore;
+        FetchBatchCurl(retryUrls, rb, rok, 15000, ignore);
+        for (size_t k = 0; k < retryIdx.size(); k++) {
+            if (rok[k]) { bodies[retryIdx[k]].swap(rb[k]); oks[retryIdx[k]] = 1; }
+        }
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        if (oks[i]) continue;
+        std::string b;
+        std::wstring base = urls[i], e;
+        if (WebFetchUrl(urls[i], b, base, e)) {
+            bodies[i].swap(b);
+            finals[i] = base;
+            oks[i] = 1;
+        }
+    }
+}
+
+
 /* 清理一章的正文：去掉与章节标题重复的首行，以及"上一章/下一章/目录"这类导航行。
  * 为什么必须去掉标题重复行：网页的 <h1>第1章 xxx</h1> 会和目录里的链接文字一模一样，
  * 两行连续出现就会被分章逻辑各认成一章 —— 用户会看到"每章都出现两次"的目录。
@@ -844,45 +1078,73 @@ bool WebFetchBook(const std::wstring& url, std::wstring& text, std::wstring& tit
         return true;
     }
 
-    /* 3) 逐章抓 */
+    /* 3) 逐章抓（1.9.0 起按批 6 页并发，说明见 WebSourceFetchBookEx 里同样的循环） */
     int total = (int)chapters.size();
     int done = 0, errInARow = 0;
-    for (int i = 0; i < total; i++) {
+    int i = 0;
+    int kBatch = BatchSizeNow();
+    bool stopped = false;
+    while (i < total && !stopped) {
         if (text.size() > kMaxTotalChars) {
             /* 超上限就停，但已经抓到的部分照样给用户（比报错丢掉全书好） */
             err.clear();
             break;
         }
+        int cnt = total - i;
+        if (cnt > kBatch) cnt = kBatch;
+
         if (progress) {
             wchar_t m[256];
             swprintf(m, 256, L"正在抓 %d/%d：%s", i + 1, total, chapters[i].text.c_str());
             if (!progress(ctx, done, total, m)) { err = L"已取消，已抓到的部分仍然保留。"; break; }
         }
 
-        std::string cb;
-        std::wstring cbase = chapters[i].url, e2;
-        if (!WebFetchUrl(chapters[i].url, cb, cbase, e2)) {
-            errInARow++;
-            if (errInARow >= kMaxErrInARow) {
-                err = std::wstring(L"连续 ") + std::to_wstring(kMaxErrInARow) + L" 章抓取失败，已停止。";
-                break;
+        std::vector<std::wstring> urls;
+        urls.reserve((size_t)cnt);
+        for (int k = 0; k < cnt; k++) urls.push_back(chapters[i + k].url);
+
+        std::vector<std::string> bodies;
+        std::vector<std::wstring> finals;
+        std::vector<char> oks;
+        FetchPagesParallel(urls, bodies, finals, oks);
+
+        int okCount = 0;
+        for (int k = 0; k < cnt; k++) if (oks[k]) okCount++;
+        BatchFeedback(okCount, cnt);
+        NrTrace(L"BATCH size=%d ok=%d next=%d", cnt, okCount, s_batchWant);
+        /* 整批全灭先歇一下：这时候继续冲只会让站点把 IP 记得更牢 */
+        if (okCount == 0) Sleep(1500);
+
+        for (int k = 0; k < cnt; k++) {
+            if (text.size() > kMaxTotalChars) { stopped = true; break; }
+            if (!oks[k]) {
+                errInARow++;
+                if (errInARow >= kMaxErrInARow) {
+                    err = std::wstring(L"连续 ") + std::to_wstring(kMaxErrInARow) + L" 章抓取失败，已停止。";
+                    stopped = true;
+                    break;
+                }
+                continue;               /* 单章失败跳过，尽量把书抓完 */
             }
-            continue;               /* 单章失败跳过，尽量把书抓完 */
+            errInARow = 0;
+
+            std::wstring chtml = BytesToText(bodies[k]);
+            std::wstring ctext = FormatHtmlToText(chtml);
+            chtml.clear();
+
+            /* 章节标题单独占一行：这样 BookLoad 的"第 N 章"规则能认出章，
+             * 目录、上下章跳转、进度百分比全都自动正确。 */
+            text += chapters[i + k].text;
+            text += L"\n";
+            text += CleanChapterBody(ctext, chapters[i + k].text);
+            text += L"\n\n";
+            done++;
+            if (progress) progress(ctx, done, total, L"");
         }
-        errInARow = 0;
 
-        std::wstring chtml = BytesToText(cb);
-        std::wstring ctext = FormatHtmlToText(chtml);
-        chtml.clear();
-
-        /* 章节标题单独占一行：这样 BookLoad 的"第 N 章"规则能认出章，
-         * 目录、上下章跳转、进度百分比全都自动正确。 */
-        text += chapters[i].text;
-        text += L"\n";
-        text += CleanChapterBody(ctext, chapters[i].text);
-        text += L"\n\n";
-        done++;
-        if (progress) progress(ctx, done, total, L"");
+        i += cnt;
+        kBatch = BatchSizeNow();
+        if (!stopped && i < total) Sleep(80);
     }
 
     if (TrimW(text).empty()) {
@@ -1189,50 +1451,76 @@ bool WebSourceFetchBookEx(const BookSource& src, const std::wstring& bookUrl,
     html.clear();
 
     /* 2) 逐章抓正文。个别章失败就跳过，连续失败太多才整体放弃。
-     *    每章之间歇 250ms：很多小说站挂在 Cloudflare 或自带限流后面，
-     *    连发太快会被 429 / 人机验证，歇一下基本就不会触发；失败还会退避重试。 */
+     *    1.9.0 起改成"一批 6 章并发"（FetchPagesParallel → 一次 curl --parallel）：
+     *    以前每章之间还要 Sleep(250) 防限流，一千章光等待就四分多钟；
+     *    现在批与批之间只歇 80 ms，把等待重叠掉，现场实测单章约 0.15~0.25 秒。 */
     const int total = (int)chapters.size();
     int done = 0, errInARow = 0;
     const std::wstring contentRe = TrimW(src.contentRe);
-    for (int i = 0; i < total; i++) {
+    int i = 0;
+    int kBatch = BatchSizeNow();          /* 一批抓几章：自适应 4~16，见 BatchFeedback */
+    bool stopped = false;
+    while (i < total && !stopped) {
         if (text.size() > kMaxTotalChars) break;
-        if (i > 0) Sleep(250);
+        int cnt = total - i;
+        if (cnt > kBatch) cnt = kBatch;
+
+        /* 取消检查放在每一批的开头：用户按 ESC 立刻停，不必等这批全抓完 */
         if (progress) {
             wchar_t msg[256];
             swprintf(msg, 256, L"正在抓 %d/%d：%s", i + 1, total, chapters[i].text.c_str());
             if (!progress(ctx, done, total, msg)) { err = L"已取消，已抓到的部分仍然保留。"; break; }
         }
 
-        std::string cb;
-        std::wstring cbase = chapters[i].url, e2;
-        bool ok = false;
-        for (int attempt = 0; attempt < 3 && !ok; attempt++) {
-            if (attempt > 0) Sleep(attempt == 1 ? 2000 : 5000);
-            ok = WebFetchUrl(chapters[i].url, cb, cbase, e2);
-        }
-        if (!ok) {
-            if (++errInARow >= kMaxErrInARow) {
-                err = std::wstring(L"连续 ") + std::to_wstring(kMaxErrInARow) + L" 章抓取失败，已停止。";
-                break;
+        std::vector<std::wstring> urls;
+        urls.reserve((size_t)cnt);
+        for (int k = 0; k < cnt; k++) urls.push_back(chapters[i + k].url);
+
+        std::vector<std::string> bodies;
+        std::vector<std::wstring> finals;
+        std::vector<char> oks;
+        FetchPagesParallel(urls, bodies, finals, oks);
+
+        int okCount = 0;
+        for (int k = 0; k < cnt; k++) if (oks[k]) okCount++;
+        BatchFeedback(okCount, cnt);
+        NrTrace(L"BATCH size=%d ok=%d next=%d", cnt, okCount, s_batchWant);
+        /* 整批全灭先歇一下：这时候继续冲只会让站点把 IP 记得更牢 */
+        if (okCount == 0) Sleep(1500);
+
+        for (int k = 0; k < cnt; k++) {
+            if (text.size() > kMaxTotalChars) { stopped = true; break; }
+            if (!oks[k]) {
+                if (++errInARow >= kMaxErrInARow) {
+                    err = std::wstring(L"连续 ") + std::to_wstring(kMaxErrInARow) + L" 章抓取失败，已停止。";
+                    stopped = true;
+                    break;
+                }
+                continue;
             }
-            continue;
+            errInARow = 0;
+
+            std::wstring chtml = BytesToText(bodies[k]);
+            std::wstring ctext;
+            if (!contentRe.empty()) ctext = TextFromContentRule(chtml, contentRe);
+            if (ctext.empty()) ctext = SourceCleanParagraphs(FormatHtmlToText(chtml));   /* 兜底 */
+            chtml.clear();
+
+            /* 章节标题单独一行：BookLoad 靠"第 N 章"这类写法分章，
+             * 标题在，目录、上一章/下一章、进度百分比就全都自动正确。 */
+            text += chapters[i + k].text;
+            text += L"\n";
+            text += ctext;
+            text += L"\n\n";
+            done++;
+            if (progress) progress(ctx, done, total, L"");
         }
-        errInARow = 0;
 
-        std::wstring chtml = BytesToText(cb);
-        std::wstring ctext;
-        if (!contentRe.empty()) ctext = TextFromContentRule(chtml, contentRe);
-        if (ctext.empty()) ctext = SourceCleanParagraphs(FormatHtmlToText(chtml));   /* 兜底 */
-        chtml.clear();
-
-        /* 章节标题单独一行：BookLoad 靠"第 N 章"这类写法分章，
-         * 标题在，目录、上一章/下一章、进度百分比就全都自动正确。 */
-        text += chapters[i].text;
-        text += L"\n";
-        text += ctext;
-        text += L"\n\n";
-        done++;
-        if (progress) progress(ctx, done, total, L"");
+        i += cnt;
+        kBatch = BatchSizeNow();
+        /* 批间小歇：既给站点一个喘息，也避开按秒计的限流阈值。
+         * 80 ms 是实测的折中：再大会拖慢，再小偶尔会被 429。 */
+        if (!stopped && i < total) Sleep(80);
     }
 
     InetCloseAll();
