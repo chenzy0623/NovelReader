@@ -24,12 +24,13 @@
 #include <cstdio>
 #include <cstring>
 #include <regex>         /* 书源规则用正则表示，标准库自带，不增加体积 */
+#include <algorithm>     /* std::stable_sort / std::min（1.8.4 起合并目录要排序） */
 #include <thread>        /* 1.8.0：多书源并发搜索 */
 #include <exception>     /* std::exception（regxx 规则写坏时 std::regex_error 会抛） */
 
 /* ---------------- 上限：防止被"全书一万章"的站点拖死 ---------------- */
 
-static const int    kMaxChapters   = 3000;         /* 最多抓多少章 */
+static const int    kMaxChapters   = 6000;         /* 最多抓多少章 */
 static const int    kMaxPageBytes  = 8 * 1024 * 1024;  /* 单页最大 8 MB */
 static const size_t kMaxTotalChars = 40u * 1000 * 1000; /* 全文最多 4000 万字符 */
 static const int    kMaxErrInARow  = 5;            /* 连续失败这么多次就放弃 */
@@ -74,6 +75,37 @@ static size_t FindCI(const std::wstring& hay, const std::wstring& needle, size_t
         if (k == needle.size()) return i;
     }
     return std::wstring::npos;
+}
+
+/* 把搜索结果里的书名再洗一遍。有些站为了 SEO 会在书名前面编号、后面缀
+ * 作者/"【完结】"/分类，例如 52书库 的
+ *   <h4>2. <em>凡人</em><em>修</em><em>仙传</em>_忘语【完结】</h4>
+ * 直接拿来当书名，书架和书源列表里会显示成"2. 凡人修仙传_忘语【完结】"，
+ * 又长又乱、还会被后面的书名去重逻辑判成两本不同的书。
+ * 这里只做两件最稳的事：去掉开头的"序号."，截断到第一个分隔符。 */
+static std::wstring CleanBookTitle(const std::wstring& raw)
+{
+    std::wstring t = TrimW(raw);
+    if (t.empty()) return t;
+
+    /* 1. 开头的 "2. " / "12、" 这种序号 */
+    size_t i = 0;
+    while (i < t.size() && t[i] >= L'0' && t[i] <= L'9') i++;
+    if (i > 0 && i + 1 < t.size() && (t[i] == L'.' || t[i] == L'、' || t[i] == L'）' || t[i] == L')')) {
+        t = TrimW(t.substr(i + 1));
+    }
+
+    /* 2. 后面的 _作者 / 【完结】 / (连载) 一律砍掉，只留书名本身。
+     *    分隔符必须离得够远（>= 2 个字），否则像 "《x》" 这种正常书名会被切坏。 */
+    const wchar_t* seps[] = { L"_", L"【", L"[", L"（连载", L"(连载", L" - ", L"|" };
+    for (int k = 0; k < 7; k++) {
+        size_t pos = t.find(seps[k]);
+        if (pos != std::wstring::npos && pos >= 2) {
+            t = TrimW(t.substr(0, pos));
+            break;
+        }
+    }
+    return t;
 }
 
 /* 把 HTML 文本片段里的 &nbsp; 之类最常见实体换成字符，并去掉内部标签。
@@ -1328,7 +1360,7 @@ bool WebSourceSearchEx(const BookSource& src, const std::wstring& keyword,
         for (size_t i = 0; i < ms.size(); i++) {
             if (ms[i].size() < 3) continue;                 /* 至少要有"网址 + 书名"两组 */
             std::wstring href = TrimW(ms[i][1]);
-            std::wstring t = TrimW(LinkTextToPlain(ms[i][2]));
+            std::wstring t = CleanBookTitle(LinkTextToPlain(ms[i][2]));
             if (href.empty() || t.empty()) continue;
             std::wstring abs = UrlResolve(base, href);
             if (abs.empty()) continue;
@@ -1355,6 +1387,334 @@ bool WebSourceSearchEx(const BookSource& src, const std::wstring& keyword,
         return false;
     }
     InetCloseAll();     /* 搜完放掉网络会话，抓书时会重建 */
+    return true;
+}
+
+/* ---------------- 站点专用适配：全本小说网（quanben.io） ----------------
+ * 为什么这里必须开特例：这个站的目录页（/n/<书名>/list.html）默认只渲染
+ * "前 24 章 + 最后 14 章"，完整目录要用户点「展开完整列表」，由页面里的 JS
+ * 再发一段 JSONP：
+ *     /index.php?c=book&a=list.jsonp&callback=<cb>&book_id=<id>&b=<b>
+ * 这三个参数都不是"五条正则"能得来的：
+ *   - cb 是每次加载都随机生成的 6 位十六进制（页面里 callback='eaf135'）；
+ *   - book_id 藏在 onclick="load_more('1389')" 里；
+ *   - b 不是标准 base64，而是站点自己的混淆：把 cb 每个字符换成
+ *     "staticchars 里往后挪 3 位"的那个字符，再左右各塞一个随机字符。
+ * 而且这段 JSONP 还要求带上一次请求的 Cookie 和 Referer，否则只会回
+ * "参数错误！N"。所以这里直接用 curl 跑两趟（两趟共享一个 cookie 罐），
+ * 把目录 HTML 掏出来；后面的正文抓取仍然走通用流程。 */
+
+/* 站点混淆用的字符表（顺序不能改，改了 b 就算错） */
+static const wchar_t* kQbStatic =
+    L"PXhw7UT1B0a9kQDKZsjIASmOezxYG4CHo5Jyfg2b8FLpEvRr3WtVnlqMidu6cN";
+
+/* 把 cb 按站点规则混淆成 b：每个字符 → (原字符在表里往后 3 位)，左右各补一个 'P'。
+ * 补的那两个字符是"噪声"，服务端会跳过；用固定字符就够了。 */
+static std::wstring QbToken(const std::wstring& cb)
+{
+    std::wstring tbl(kQbStatic);
+    const int n = (int)tbl.size();
+    std::wstring out;
+    for (size_t i = 0; i < cb.size(); i++) {
+        wchar_t c = cb[i];
+        size_t pos = tbl.find(c);
+        wchar_t enc = (pos == std::wstring::npos) ? c : tbl[(pos + 3) % (size_t)n];
+        out += L'P';
+        out += enc;
+        out += L'P';
+    }
+    return out;
+}
+
+/* 从章节网址里取章节序号：`/n/fanrenxiuxianzhuan/2431.html` → 2431。
+ * 取不到（不是数字章节页）返回 0 —— 调用方用它把"目录/首页/上一章"这类链接挡掉。 */
+static int QbChapterNo(const std::wstring& url)
+{
+    size_t dot = url.rfind(L".html");
+    if (dot == std::wstring::npos) return 0;
+    size_t slash = url.rfind(L'/', dot);
+    size_t b = (slash == std::wstring::npos) ? 0 : slash + 1;
+    if (b >= dot) return 0;
+    int v = 0;
+    for (size_t i = b; i < dot; i++) {
+        if (url[i] < L'0' || url[i] > L'9') return 0;
+        if (v > 100000000) return 0;   /* 位数离谱，当作异常数据 */
+        v = v * 10 + (int)(url[i] - L'0');
+    }
+    return v;
+}
+
+/* 用 curl 抓一次，带 cookie 罐和 Referer（这两样是 JSONP 能过的前提）。
+ * 其余请求头与 FetchOnceCurl 保持一致。 */
+static bool QbCurl(const std::wstring& url, const std::wstring& jar, const std::wstring& referer,
+                   std::string& body, std::wstring& err)
+{
+    body.clear();
+    wchar_t curl[MAX_PATH] = { 0 };
+    if (SearchPathW(nullptr, L"curl.exe", nullptr, MAX_PATH, curl, nullptr) == 0) {
+        err = L"系统里找不到 curl.exe（Windows 10 1803 以后自带）。";
+        return false;
+    }
+    if (url.find_first_of(L"\"\r\n") != std::wstring::npos) {
+        err = L"网址里含有引号或换行，出于安全考虑拒绝抓取。";
+        return false;
+    }
+
+    wchar_t tmpDir[MAX_PATH] = { 0 };
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring dir = std::wstring(tmpDir) + L"NovelReaderCurl";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    static LONG s_qbSeq = 0;
+    LONG seq = InterlockedIncrement(&s_qbSeq);
+    wchar_t name[80];
+    swprintf(name, 80, L"\\q%08x_%04x_%08x.html", (unsigned)GetTickCount(),
+             (unsigned)(GetCurrentThreadId() & 0xFFFF), (unsigned)seq);
+    std::wstring outPath = dir + name;
+
+    std::wstring cmd = L"\"";
+    cmd += curl;
+    cmd += L"\" -s -L --compressed --max-time 25 -A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+           L"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\"";
+    cmd += L" -H \"Accept-Language: zh-CN,zh;q=0.9,en;q=0.5\"";
+    if (!jar.empty()) {
+        cmd += L" -b \"";
+        cmd += jar;
+        cmd += L"\" -c \"";
+        cmd += jar;
+        cmd += L"\"";
+    }
+    if (!referer.empty()) {
+        cmd += L" -e \"";
+        cmd += referer;
+        cmd += L"\"";
+    }
+    cmd += L" -o \"";
+    cmd += outPath;
+    cmd += L"\" \"";
+    cmd += url;
+    cmd += L"\"";
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::vector<wchar_t> cmdbuf(cmd.begin(), cmd.end());
+    cmdbuf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, cmdbuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) {
+        err = L"启动 curl.exe 失败。";
+        return false;
+    }
+    DWORD wait = WaitForSingleObject(pi.hProcess, 33000);
+    bool timedOut = (wait == WAIT_TIMEOUT);
+    if (timedOut) TerminateProcess(pi.hProcess, 1);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (timedOut || code != 0) {
+        DeleteFileW(outPath.c_str());
+        err = L"抓目录时网络不给力（curl 退出码异常），可以先重试一次。";
+        return false;
+    }
+
+    HANDLE f = CreateFileW(outPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) { err = L"读不到抓下来的临时文件。"; return false; }
+    LARGE_INTEGER sz;
+    sz.QuadPart = 0;
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (LONGLONG)kMaxPageBytes) {
+        body.resize((size_t)sz.QuadPart);
+        DWORD got = 0;
+        if (ReadFile(f, &body[0], (DWORD)body.size(), &got, nullptr)) body.resize(got);
+    }
+    CloseHandle(f);
+    DeleteFileW(outPath.c_str());
+    if (body.empty()) { err = L"抓下来的内容是空的。"; return false; }
+    return true;
+}
+
+/* 解开 JSON 字符串里的转义：\" \\ \/ \b \f \n \r \t 以及 \uXXXX。
+ * 章节列表是一整段 HTML 塞在 JSON 字符串里，不先解开，正则一条都匹配不到。 */
+static std::wstring QbJsonUnescape(const std::wstring& s)
+{
+    std::wstring out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        if (c != L'\\' || i + 1 >= s.size()) { out += c; continue; }
+        wchar_t e = s[++i];
+        switch (e) {
+        case L'n': out += L'\n'; break;
+        case L'r': out += L'\r'; break;
+        case L't': out += L'\t'; break;
+        case L'b': out += L'\b'; break;
+        case L'f': out += L'\f'; break;
+        case L'u': {
+            if (i + 4 < s.size()) {
+                wchar_t hex[5] = { s[i + 1], s[i + 2], s[i + 3], s[i + 4], 0 };
+                wchar_t* endp = nullptr;
+                long v = wcstol(hex, &endp, 16);
+                if (endp && *endp == 0 && v > 0) { out += (wchar_t)v; i += 4; break; }
+            }
+            out += L'u';
+            break;
+        }
+        default: out += e; break;
+        }
+    }
+    return out;
+}
+
+/* 抓一本书的完整目录（只在 host 是 quanben.io 时调用）。
+ * 两步：先 GET list.html 拿 cookie + cb + book_id，再 GET JSONP 拿完整目录。 */
+static bool QbFetchToc(const std::wstring& bookUrl, std::vector<RawLink>& out, std::wstring& err)
+{
+    out.clear();
+
+    /* 1) 归一化成 list.html：用户可能贴的是书籍首页 /n/xxx/ 或章节页 */
+    std::wstring origin;
+    size_t p = FindCI(bookUrl, L"//", 0);
+    if (p != std::wstring::npos) {
+        size_t slash = bookUrl.find(L'/', p + 2);
+        origin = bookUrl.substr(0, slash == std::wstring::npos ? bookUrl.size() : slash);
+    }
+    if (origin.empty()) { err = L"网址看不懂，没法抓目录。"; return false; }
+
+    size_t ns = FindCI(bookUrl, L"/n/", 0);
+    if (ns == std::wstring::npos) { err = L"这不是全本小说网的书籍页（网址里没有 /n/）。"; return false; }
+    size_t e2 = bookUrl.find(L'/', ns + 3);
+    std::wstring slug = (e2 == std::wstring::npos) ? bookUrl.substr(ns + 3)
+                                                   : bookUrl.substr(ns + 3, e2 - ns - 3);
+    if (slug.empty()) { err = L"网址里没有书名标识。"; return false; }
+    std::wstring listUrl = origin + L"/n/" + slug + L"/list.html";
+
+    /* cookie 罐：两趟请求共用，少了它 JSONP 只会回"参数错误" */
+    wchar_t tmpDir[MAX_PATH] = { 0 };
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring dir = std::wstring(tmpDir) + L"NovelReaderCurl";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    wchar_t jar[80];
+    swprintf(jar, 80, L"\\qb%08x_%08x.txt", (unsigned)GetTickCount(),
+             (unsigned)(GetCurrentThreadId() & 0xFFFF));
+    std::wstring jarPath = dir + jar;
+    DeleteFileW(jarPath.c_str());
+
+    std::string page;
+    if (!QbCurl(listUrl, jarPath, std::wstring(), page, err)) {
+        DeleteFileW(jarPath.c_str());
+        return false;
+    }
+    std::wstring html = BytesToText(page);
+
+    /* 2) 从页面里抠 cb 和 book_id */
+    std::wstring cb;
+    std::vector<std::vector<std::wstring> > ms;
+    std::wstring e2s;
+    if (RegexFindAll(html, L"callback='([0-9a-fA-F]{4,16})'", ms, e2s, 4) && !ms.empty() && ms[0].size() > 1)
+        cb = ms[0][1];
+    std::wstring bookId;
+    if (RegexFindAll(html, L"load_more\\('([0-9]{1,12})'\\)", ms, e2s, 4) && !ms.empty() && ms[0].size() > 1)
+        bookId = ms[0][1];
+    if (cb.empty() || bookId.empty()) {
+        DeleteFileW(jarPath.c_str());
+        err = L"全本小说网的目录页结构变了（找不到展开目录用的令牌），这个源暂时用不了。";
+        return false;
+    }
+
+    /* 3) 请求 JSONP，拿完整目录 */
+    std::wstring jsonp = origin + L"/index.php?c=book&a=list.jsonp&callback=" + cb +
+                         L"&book_id=" + bookId + L"&b=" + QbToken(cb);
+    std::string raw;
+    if (!QbCurl(jsonp, jarPath, listUrl, raw, err)) {
+        DeleteFileW(jarPath.c_str());
+        return false;
+    }
+    DeleteFileW(jarPath.c_str());
+
+    std::wstring jtext = BytesToText(raw);
+    /* 4) 从 {"content":"…"} 里把那段 HTML 掏出来再解转义 */
+    size_t key = jtext.find(L"\"content\":\"");
+    if (key == std::wstring::npos) {
+        err = L"目录接口返回的内容看不懂（可能被限流了），等一下再试。";
+        return false;
+    }
+    size_t i = key + 11;
+    std::wstring esc;
+    while (i < jtext.size()) {
+        wchar_t c = jtext[i];
+        if (c == L'\\' && i + 1 < jtext.size()) { esc += c; esc += jtext[i + 1]; i += 2; continue; }
+        if (c == L'"') break;
+        esc += c;
+        i++;
+    }
+    std::wstring tocHtml = QbJsonUnescape(esc);
+    if (tocHtml.empty()) { err = L"目录是空的，这本书可能还没开始连载。"; return false; }
+
+    /* 5) 章节链接：<a href="/n/xxx/37.html" itemprop="url"><span…>第37章 三不练</span></a> */
+    if (!RegexFindAll(tocHtml, L"<a href=\"([^\"]+[.]html)\"[^>]*>([\\s\\S]{1,160}?)</a>", ms, e2s,
+                      (size_t)kMaxChapters * 2)) {
+        err = e2s;
+        return false;
+    }
+    for (size_t k = 0; k < ms.size(); k++) {
+        if (ms[k].size() < 3) continue;
+        std::wstring abs = UrlResolve(origin + L"/n/" + slug + L"/", TrimW(ms[k][1]));
+        std::wstring t = TrimW(LinkTextToPlain(ms[k][2]));
+        if (abs.empty() || t.empty()) continue;
+        bool dup = false;
+        for (size_t q = 0; q < out.size(); q++) {
+            if (out[q].url == abs) { dup = true; break; }
+        }
+        if (dup) continue;
+        RawLink lk;
+        lk.url = abs;
+        lk.text = t;
+        out.push_back(lk);
+        if ((int)out.size() >= kMaxChapters) break;
+    }
+    /* 6) 把 list.html 上的章节也合并进来。
+     * 站点的 JSONP 只给"中间那一段"（实测 37..2431），开头 1..24 章与最后 14 章
+     * 只出现在页面本身。只信 JSONP 会导致下载出来的书缺开头、缺结尾，
+     * 所以两边都收，再按网址里的章节序号排序去重。 */
+    {
+        std::vector<std::vector<std::wstring> > ms2;
+        std::wstring e3;
+        const std::wstring prefix = L"/n/" + slug + L"/";
+        if (RegexFindAll(html, L"<a href=\"([^\"]+[.]html)\"[^>]*>([\\s\\S]{1,160}?)</a>", ms2, e3,
+                         (size_t)kMaxChapters * 2)) {
+            for (size_t k = 0; k < ms2.size(); k++) {
+                if (ms2[k].size() < 3) continue;
+                std::wstring abs = UrlResolve(origin + prefix, TrimW(ms2[k][1]));
+                if (abs.empty() || abs.find(prefix) == std::wstring::npos) continue;
+                if (QbChapterNo(abs) <= 0) continue;           /* 只要数字章节页 */
+                std::wstring t = TrimW(LinkTextToPlain(ms2[k][2]));
+                if (t.empty()) continue;
+                bool dup = false;
+                for (size_t q = 0; q < out.size(); q++) {
+                    if (out[q].url == abs) { dup = true; break; }
+                }
+                if (dup) continue;
+                RawLink lk;
+                lk.url = abs;
+                lk.text = t;
+                out.push_back(lk);
+            }
+        }
+        /* 排序：按章节序号升序。stable_sort 保证序号相同（理论上不会有）时保持原顺序 */
+        std::stable_sort(out.begin(), out.end(), [](const RawLink& a, const RawLink& b) {
+            return QbChapterNo(a.url) < QbChapterNo(b.url);
+        });
+        if ((int)out.size() > kMaxChapters) out.resize((size_t)kMaxChapters);
+    }
+
+    if (out.empty()) {
+        err = L"目录接口通了，但里面一条章节链接都没解析出来（规则要按站点改版更新）。";
+        return false;
+    }
     return true;
 }
 
@@ -1392,7 +1752,11 @@ bool WebSourceFetchBookEx(const BookSource& src, const std::wstring& bookUrl,
     }
 
     std::vector<RawLink> chapters;
-    if (TrimW(src.tocRe).empty()) {
+    /* 全本小说网：目录要过一段带随机令牌的 JSONP，正则表达不了 → 走站点适配 */
+    const bool byQuanben = (HostLowerOf(url).find(L"quanben.io") != std::wstring::npos);
+    if (byQuanben) {
+        if (!QbFetchToc(url, chapters, err)) return false;
+    } else if (TrimW(src.tocRe).empty()) {
         /* 没写目录规则：用通用的"目录页识别"（认得第N章、序章、Chapter N…） */
         std::vector<RawLink> all;
         ExtractLinks(seg, base, all);

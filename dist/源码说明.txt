@@ -1,4 +1,4 @@
-﻿﻿NovelReader 1.8.3 —— 源码说明与编译方法
+﻿﻿NovelReader 1.8.4 —— 源码说明与编译方法
 ==========================================
 
 这个文件夹里是阅读器的全部源码：纯 C++17 + Win32 API，没有任何第三方库
@@ -389,3 +389,35 @@ trace 覆盖：菜单命令分发、搜索链路、书源搜索各源结果、�
     滚动时只做 FillRect + DrawText，不再逐行测量；
   - 对话框加 WS_CLIPCHILDREN + WM_ERASEBKGND 返回 1，滚动时父窗口重绘不会盖住列表、不整块闪。
   实测 200 条结果逐行滚动 8.6 ms/行（约 116 行/秒）。
+
+----------------------------------------------------------------
+附：1.8.4 出厂预设书源
+
+src/source.cpp 里除了 SourceBuiltin()（0 号内置源），还多了两个出厂预设：
+
+  SourcePreset52shuku()   52书库（整本分页）
+      search   https://www.52shuku.net/so/search.php?q={kw}
+      listRe   <article class="excerpt">…<a href="(…)"><h4>(…)</h4>
+      tocStart <ul class="list clearfix">
+      tocRe    <a href="(…)">第 N 页</a>          ← "一页当一章"
+      content  <article class="article-content">…</article>
+
+  SourcePresetQuanben()   全本小说网
+      搜索/书名/正文都是普通规则；目录规则只是兜底，真正靠 QbFetchToc() 站点适配。
+
+SourceEnsurePresets() 在 SourceLoad() 里被调用：按名字（lstrcmpiW）比对，
+缺哪个补哪个，补完SourceSave() 落盘。老用户 ini 里已有同名源时不会重复添加，
+自己改过的规则也不会被覆盖。
+
+QbFetchToc()（src/web.cpp）四步：
+  1. 抓 /n/<slug>/list.html，从里面抠 callback='xxxxxx' 与 load_more('1389')；
+  2. 用 QbToken() 把 callback 逐字按站点字符表往后移 3 位、两侧补 'P'，得到参数 b；
+  3. 带 cookie 罐（curl -b/-c）与 referer 请求
+     /index.php?c=book&a=list.jsonp&callback=…&book_id=…&b=…；
+     少了 cookie/referer 服务端只回"参数错误"；
+  4. 从 {"content":"…"} 里掏 HTML、QbJsonUnescape() 解转义，
+     正则收章节，再把 list.html 上的章节并进来，按 QbChapterNo() 升序排序去重
+     （JSONP 只给中间一段，头尾在页面上）。
+
+顺带：kMaxChapters 从 3000 提到 6000（52书库整本 3800+ 页），
+CleanBookTitle() 会去掉搜索结果书名里的 "2." 前缀和 _【（等后缀。

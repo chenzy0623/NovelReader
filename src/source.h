@@ -66,6 +66,20 @@ const BookSource& SourceBuiltin();
  * SourceLoad 结束时和"恢复内置"按钮都会调用它。 */
 void SourceEnsureBuiltin();
 
+/* 出厂预设源之一：52书库（整本分页型站点）。
+ * 这个站的书籍页没有章节列表，只有"第 1 页 … 第 N 页"的整本分页，
+ * 所以规则按"一页当一章"下载，下完再由程序自己从正文里认出真正的第X章。 */
+const BookSource& SourcePreset52shuku();
+
+/* 出厂预设源之二：全本小说网（quanben.io）。
+ * 它的完整目录藏在带随机令牌的 JSONP 里，由 web.cpp 的 QbFetchToc() 取，
+ * 这里的目录规则只是"段适配失效时的兜底"。 */
+const BookSource& SourcePresetQuanben();
+
+/* 把出厂预设源按名字补齐（已有的同名源不动），返回 true 表示这次加了新源。
+ * SourceLoad 里调用：老用户升级后能自动拿到新预置源，又不会冲掉自己的改动。 */
+bool SourceEnsurePresets();
+
 /* 追加一个空书源（名字默认"新书源"），返回它的下标。
  * 返回 -1 表示已经到上限（16 个）—— 书源列表只在 ini 里存几行文本，
  * 限个数是为了让界面上的下拉框不至于长得离谱。 */

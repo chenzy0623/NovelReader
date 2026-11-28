@@ -15,6 +15,7 @@
 #include <vector>
 #include "../src/common.h"
 #include "../src/web.h"
+#include "../src/source.h"
 
 /* 按 UTF-8 写一段文字到标准输出（不受控制台代码页影响） */
 static void Say(const std::wstring& s)
@@ -59,6 +60,11 @@ static bool Progress(void*, int done, int total, const std::wstring& msg)
 
 int wmain(int argc, wchar_t** argv)
 {
+    /* 书源和"当前书源"都存在 ini 里：不先读 ini 就只能用内置源，
+     * 测新源时会得到"怎么还是老站的搜索结果"这种假象。 */
+    IniInit();
+    SourceLoad();
+
     if (argc < 2) {
         SayLine(L"用法: srctest.exe <关键词> [序号]   或   srctest.exe --url <书籍页网址>");
         return 1;
@@ -67,6 +73,7 @@ int wmain(int argc, wchar_t** argv)
     /* 直接按网址抓：用来验证 .com → .net 改写和详情页解析 */
     if (std::wstring(argv[1]) == L"--url") {
         if (argc < 3) { SayLine(L"缺网址"); return 1; }
+        if (argc >= 4) g_limit = _wtoi(argv[3]);   /* 可选：只抓前 N 章，方便冒烟 */
         std::wstring text, title, err;
         SayLine(L"抓取中…");
         DWORD t0 = GetTickCount();
@@ -78,6 +85,9 @@ int wmain(int argc, wchar_t** argv)
         SayLine(b);
         return 0;
     }
+
+    /* 打印当前书源，免得"以为测的是新源、其实用的是内置源" */
+    Say(L"当前书源 = " + SourceList()[(size_t)SourceCurrent()].name);
 
     /* 搜索 */
     std::vector<WebBookHit> hits;
@@ -121,6 +131,27 @@ int wmain(int argc, wchar_t** argv)
             lines++;
             if (j >= text.size()) break;
             i = j + 1;
+        }
+
+        /* 可选第 4 个参数：把抓到的正文存成文件（UTF-8），
+         * 方便再拿 loadtest 检查分章、搜索是否正常 */
+        if (argc >= 5) {
+            HANDLE hf = CreateFileW(argv[4], GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                int need = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(),
+                                               nullptr, 0, nullptr, nullptr);
+                std::string u8;
+                if (need > 0) {
+                    u8.resize((size_t)need);
+                    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(),
+                                        &u8[0], need, nullptr, nullptr);
+                }
+                DWORD wrote = 0;
+                WriteFile(hf, u8.data(), (DWORD)u8.size(), &wrote, nullptr);
+                CloseHandle(hf);
+                SayLine(std::wstring(L"已保存: ") + argv[4]);
+            }
         }
     }
     return 0;

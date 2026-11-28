@@ -1,13 +1,13 @@
 # 小说阅读器 NovelReader
 
 一个**单文件、免安装、零依赖**的 Windows 小说阅读器。用 C++17 + Win32 从零写成，
-**1111 KB** 一个 exe，双击就能用，不写注册表、不装运行库、不需要联网。
+**1137 KB** 一个 exe，双击就能用，不写注册表、不装运行库、不需要联网。
 
 支持 **TXT / EPUB / PDF / DOCX / HTML / Markdown**，自动识别章节，全文搜索，
 记忆阅读位置，自动下滑，书签，换字体，自定义配色，还能直接把网页小说抓成本地书。
 
-![版本](https://img.shields.io/badge/version-1.8.3-blue)
-![体积](https://img.shields.io/badge/size-1111%20KB-brightgreen)
+![版本](https://img.shields.io/badge/version-1.8.4-blue)
+![体积](https://img.shields.io/badge/size-1137%20KB-brightgreen)
 ![平台](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-lightgrey)
 ![依赖](https://img.shields.io/badge/dependencies-none-success)
 ![许可](https://img.shields.io/badge/license-MIT-orange)
@@ -18,9 +18,9 @@
 
 到 [Releases](https://github.com/chenzy0623/NovelReader/releases) 下载最新版：
 
-- **[NovelReader-1.8.3-win64.zip](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.3/NovelReader-1.8.3-win64.zip)**（推荐，含使用说明和示例小说）
-- [单个 NovelReader.exe](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.3/NovelReader.exe)（只要程序本体）
-- **[NovelReader-1.8.3.apk](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.3/NovelReader-1.8.3.apk)**（安卓端，69 KB，Android 5.0+ 直接装）
+- **[NovelReader-1.8.4-win64.zip](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.4/NovelReader-1.8.4-win64.zip)**（推荐，含使用说明和示例小说）
+- [单个 NovelReader.exe](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.4/NovelReader.exe)（只要程序本体）
+- **[NovelReader-1.8.4.apk](https://github.com/chenzy0623/NovelReader/releases/download/v1.8.4/NovelReader-1.8.4.apk)**（安卓端，69 KB，Android 5.0+ 直接装）
 
 解压任意目录，双击 `NovelReader.exe` 即可。**绿色版**：阅读进度存在 exe 同目录的
 `NovelReader.ini`（目录不可写时自动改用 `%APPDATA%\NovelReader\`），删掉 ini 就等于恢复出厂。
@@ -154,6 +154,35 @@ EPUB：
 - 菜单栏被拿掉了（系统灰条在夜间配色下是全场唯一亮色），改成「菜单」按钮 + 右键弹出的弹出式菜单。
 
 ---
+
+## 1.8.4：出厂带三个书源，其中两个能直接搜书
+
+这一版把书源从"只有一个内置示例"扩到**三个出厂预设**：升级后第一次启动会自动补进书源列表，
+老用户的 ini 不用手改，也不会覆盖自己加的源。
+
+| 出厂预设 | 能搜书 | 说明 |
+| --- | --- | --- |
+| 无忧书城（内置） | 是 | 一直有的那个示例源，规则可整套替换 |
+| 52书库（整本分页） | 是 | 整本书按"第 1 页 / 第 2 页…"分页（一本书可能上千页），下载时一页当一章拉下来，再由程序自己按正文里的"第 X 章"重新分章 |
+| 全本小说网 | 是 | 目录藏在站点随机令牌的 JSONP 接口里，程序内置了站点适配（见下） |
+
+### 只有全本小说网需要"站点适配"
+
+这个站的书籍页只列**前 24 章 + 最后 14 章**，完整目录要点"展开完整列表"，靠一段 JavaScript 发 JSONP 请求：
+地址里的 `callback` 是每次刷新都变的随机串，`b` 是把 callback 逐字按站点自有字符表移位后的混淆值，
+而且必须带上前一次请求种下的 cookie 和 referer，否则只回一句"参数错误"。
+
+"名字 + 五条正则"的书源模型表达不了这种东西，所以给这个域名单独写了一段适配
+（`src/web.cpp` 的 `QbFetchToc()`）：先抓目录页拿 cookie 与令牌，再拼 JSONP 取全量目录，
+最后把页面上的章节也并进来（JSONP 只给中间一段，头尾还在页面上），按章节序号排序去重。
+实测《凡人修仙传》拿到 **2439 章**，从"第 1 章 山边小村"开始，一章不缺。
+
+### 另外两个站点为什么没加
+
+- `hetushu.com`：所有页面都返回 Cloudflare 的"Just a moment…"人机验证页，脚本请求拿不到正文；
+- `69shuba.com`：域名已经废了（403 + "page not found"，几个换过的域名也都不通）。
+
+想加别的站，照「书源管理」里的六条规则填就行；遇到需要登录、需要跑 JavaScript 的站，得先有站点适配。
 
 ## 1.8.3：抓取提速 + 书源搜书窗重做
 
@@ -531,7 +560,7 @@ PDF / EPUB / DOCX / HTML / Markdown 会**先抽出纯文本**，再走同一套�
 手机上的阅读进度会写进电脑上的同一份 `NovelReader.ini`，所以两边天然同步；
 回到电脑按 `Ctrl+Shift+G` 直接跳到手机读到的地方。
 
-> 1.7.0 起也提供了安卓 APK（`NovelReader-1.8.3.apk`，纯粹的同步 + 阅读客户端）。
+> 1.7.0 起也提供了安卓 APK（`NovelReader-1.8.4.apk`，纯粹的同步 + 阅读客户端）。
 > 网页方案仍然保留：不用装东西、不受应用商店限制，临时借用别人的手机最省事。
 
 ---
@@ -586,7 +615,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File android\build_apk.ps1
 ```
 
 不用 Gradle：脚本按 `aapt2 compile/link → javac → d8 → zipalign → apksigner` 的手工流程拼出
-`build\NovelReader-1.8.3.apk`，需要 `E:\Android\` 下的 JDK 17 + SDK build-tools（见 `dist\Android开发环境说明.txt`）。
+`build\NovelReader-1.8.4.apk`，需要 `E:\Android\` 下的 JDK 17 + SDK build-tools（见 `dist\Android开发环境说明.txt`）。
 
 ---
 
@@ -660,7 +689,7 @@ NovelReader/
 | 全文搜索 7 万字 | 即时（`< 20 ms`） |
 | 全文搜索 14.7 MB | 约 120 ms（一次性扫完，结果可到 4000 条） |
 | 内存占用（14.7 MB 的书） | 约 15 MB 私有内存（正文一次性解码进内存，段落索引只多几 MB） |
-| 程序体积 | 1089 KB（静态链接，无 DLL 依赖） |
+| 程序体积 | 1137 KB（静态链接，无 DLL 依赖） |
 
 ---
 
